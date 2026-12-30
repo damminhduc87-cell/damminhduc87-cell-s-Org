@@ -636,25 +636,6 @@ export const App: React.FC = () => {
     }
   };
 
-  // Đồng bộ nạp lại bộ dữ liệu gốc chuẩn 2 giai đoạn (T5-T8/2026: 86 ngày công, 50 ngày vi phạm đã lập CAPA)
-  const handleReloadInitiativeDataset = () => {
-    if (confirm('Bạn có muốn đồng bộ nạp lại toàn bộ dữ liệu 2 giai đoạn (Tháng 5 & 6: 42 ngày; Tháng 7 & 8: 44 ngày) từ 2 file gốc vào phần mềm không?\n\n• Giai đoạn 1 (T5-T6/2026): 42 ngày công, 28 ngày vi phạm (66.7%), 14 ngày đạt chuẩn\n• Giai đoạn 2 (T7-T8/2026): 44 ngày công, 22 ngày vi phạm (50.0%), 22 ngày đạt chuẩn\n• Toàn bộ các ngày vi phạm được ghi nhận đã xử lý hoàn tất biểu mẫu CAPA (Đã phê duyệt).')) {
-      const combined: QCResult[] = [
-        ...INITIATIVE_QC_RESULTS,
-        ...MOCK_RESULTS.filter(r => r.testId !== 'glucose' && r.testId !== 'urea' && r.testId !== 'creatinine')
-      ];
-      setRawResults(combined);
-      const combinedCapas = [
-        ...INITIATIVE_CAPA_RECORDS,
-        ...INITIAL_CAPA_RECORDS.filter(c => !INITIATIVE_CAPA_RECORDS.some(ic => ic.code === c.code))
-      ];
-      setCapas(combinedCapas);
-      safeLocalStorageSet('mdlab_results_v7', JSON.stringify(combined));
-      safeLocalStorageSet('mdlab_capas_v7', JSON.stringify(combinedCapas));
-      addToast('success', 'Đồng bộ thành công', 'Đã đồng bộ toàn bộ 86 ngày công của 2 giai đoạn vào ứng dụng. Các sự cố đã tự động hoàn tất biên bản CAPA.');
-    }
-  };
-
   // Thêm máy phân tích mới
   const handleAddAnalyzer = (newAnalyzerName: string) => {
     if (!newAnalyzerName.trim()) return;
@@ -1287,7 +1268,6 @@ export const App: React.FC = () => {
           isSyncing={isCloudSyncing}
           onStandardizeQc={handleStandardizeTargetQc}
           onOpenExportReport={() => handleOpenExportReportModal()}
-          onReloadInitiativeDataset={handleReloadInitiativeDataset}
         />
 
         {/* Main Content Viewport */}
