@@ -15,7 +15,7 @@ interface LeveyJenningsChartProps {
   onPointClick?: (result: QCResult) => void;
 }
 
-export type DisplayRangeOption = 'recent30' | 'gd1' | 'gd2' | 'all';
+export type DisplayRangeOption = 'recent30' | 'all';
 
 export const LeveyJenningsChart: React.FC<LeveyJenningsChartProps> = ({
   data,
@@ -80,20 +80,6 @@ export const LeveyJenningsChart: React.FC<LeveyJenningsChartProps> = ({
     let list = singleChartData;
     if (displayRange === 'recent30') {
       list = singleChartData.slice(-30);
-    } else if (displayRange === 'gd1') {
-      list = singleChartData.filter(d => {
-        const date = new Date(d.timestamp);
-        const m = date.getMonth() + 1;
-        const y = date.getFullYear();
-        return y === 2026 && (m === 5 || m === 6);
-      });
-    } else if (displayRange === 'gd2') {
-      list = singleChartData.filter(d => {
-        const date = new Date(d.timestamp);
-        const m = date.getMonth() + 1;
-        const y = date.getFullYear();
-        return y === 2026 && (m === 7 || m === 8);
-      });
     }
     return list.map((item, idx) => ({
       ...item,
@@ -136,18 +122,6 @@ export const LeveyJenningsChart: React.FC<LeveyJenningsChartProps> = ({
     let list = multiLevelChartData;
     if (displayRange === 'recent30') {
       list = multiLevelChartData.slice(-30);
-    } else if (displayRange === 'gd1') {
-      list = multiLevelChartData.filter((d: any) => {
-        const date = new Date(d.timestamp);
-        const m = date.getMonth() + 1;
-        return m === 5 || m === 6;
-      });
-    } else if (displayRange === 'gd2') {
-      list = multiLevelChartData.filter((d: any) => {
-        const date = new Date(d.timestamp);
-        const m = date.getMonth() + 1;
-        return m === 7 || m === 8;
-      });
     }
     return list.map((item: any, idx: number) => ({
       ...item,
@@ -438,8 +412,6 @@ export const LeveyJenningsChart: React.FC<LeveyJenningsChartProps> = ({
           </span>
           {[
             { id: 'recent30', label: '30 điểm gần nhất' },
-            { id: 'gd1', label: 'GĐ 1 (T5-T6)' },
-            { id: 'gd2', label: 'GĐ 2 (T7-T8)' },
             { id: 'all', label: `Tất cả (${data.length} điểm)` }
           ].map(opt => {
             const isSelected = displayRange === opt.id;
