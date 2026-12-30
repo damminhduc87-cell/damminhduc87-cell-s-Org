@@ -1,4 +1,4 @@
-import { QCLevel, QCConfig, QCResult, WestgardEvaluation, WestgardRuleType, WestgardStatusType } from '../types';
+import { QCLevel, QCConfig, QCLot, QCResult, WestgardEvaluation, WestgardRuleType, WestgardStatusType } from '../types';
 
 /**
  * Thuật toán Đa quy tắc Westgard (Westgard Multirule Algorithm) chuẩn y khoa
@@ -21,18 +21,55 @@ export function calculateZScore(value: number, mean: number, sd: number): number
 }
 
 /**
+ * Xác định Mean & SD chuẩn áp dụng cho từng kết quả đo (ưu tiên Mean/SD lưu kèm lúc đo, sau đó tìm theo Số Lô trong danh mục Lô, cuối cùng mới lấy cấu hình hiện tại)
+ */
+export function resolveConfigForResult(
+  res: QCResult,
+  configs: Record<QCLevel, QCConfig>,
+  lots?: QCLot[]
+): { mean: number; sd: number } {
+  if (
+    res.meanTarget !== undefined &&
+    res.sdTarget !== undefined &&
+    !isNaN(res.meanTarget) &&
+    res.sdTarget > 0
+  ) {
+    return { mean: res.meanTarget, sd: res.sdTarget };
+  }
+
+  const lotStr = (res.lotNumber || '').trim().toUpperCase();
+  if (lots && lots.length > 0 && lotStr && lotStr !== '---' && lotStr !== 'LOT-DEFAULT' && lotStr !== 'LOT-2026' && lotStr !== 'LOT-SHEET') {
+    const matchedLot = lots.find(
+      l => l.level === res.level && l.lotNumber.trim().toUpperCase() === lotStr && l.sd > 0
+    );
+    if (matchedLot) {
+      return { mean: matchedLot.mean, sd: matchedLot.sd };
+    }
+  }
+
+  const fallback = configs?.[res.level];
+  return {
+    mean: fallback?.mean ?? 0,
+    sd: fallback?.sd ?? 0
+  };
+}
+
+/**
  * Đánh giá một kết quả đo mới trong mối tương quan với lịch sử chuỗi
  * @param currentRes Kết quả đo cần đánh giá
  * @param historyToDate Danh sách các kết quả đo trước đó (đã sắp xếp tăng dần theo thời gian)
  * @param configs Cấu hình Mean/SD của tất cả các mức
+ * @param options Tùy chọn bật/tắt quy tắc Westgard
+ * @param lots Danh sách các Lô QC để tra cứu Mean/SD riêng của từng Lô
  */
 export function evaluateWestgardResult(
   currentRes: QCResult,
   historyToDate: QCResult[],
   configs: Record<QCLevel, QCConfig>,
-  options: WestgardEngineOptions = { enable10x: true, enable41s: true, enableR4s: true, enable22s: true }
+  options: WestgardEngineOptions = { enable10x: true, enable41s: true, enableR4s: true, enable22s: true },
+  lots?: QCLot[]
 ): WestgardEvaluation {
-  const currentConfig = configs?.[currentRes.level];
+  const currentConfig = resolveConfigForResult(currentRes, configs, lots);
   if (!currentConfig || currentConfig.sd <= 0) {
     return {
       status: 'passed',
@@ -48,16 +85,36 @@ export function evaluateWestgardResult(
   const currentZ = calculateZScore(currentRes.value, currentConfig.mean, currentConfig.sd);
   const absZ = Math.abs(currentZ);
 
-  // Lọc lịch sử của cùng 1 mức nồng độ (sắp xếp tăng dần theo thời gian)
+  const currentLotNorm = (currentRes.lotNumber || '').trim().toUpperCase();
+  const hasSpecificLot =
+    !!currentLotNorm &&
+    currentLotNorm !== '---' &&
+    currentLotNorm !== 'LOT-DEFAULT' &&
+    currentLotNorm !== 'LOT-2026' &&
+    currentLotNorm !== 'LOT-SHEET';
+
+  // Lọc lịch sử của cùng 1 mức nồng độ (và cùng Số Lô nếu có định danh Lô cụ thể, tránh nối chuỗi xu hướng qua ranh giới đổi Lô)
   const sameLevelHistory = historyToDate
-    .filter(r => r.level === currentRes.level && r.timestamp <= currentRes.timestamp && r.id !== currentRes.id)
+    .filter(r => {
+      if (r.level !== currentRes.level || r.timestamp > currentRes.timestamp || r.id === currentRes.id) {
+        return false;
+      }
+      if (hasSpecificLot) {
+        const rLotNorm = (r.lotNumber || '').trim().toUpperCase();
+        if (rLotNorm && rLotNorm !== '---' && rLotNorm !== 'LOT-DEFAULT' && rLotNorm !== 'LOT-2026' && rLotNorm !== 'LOT-SHEET') {
+          return rLotNorm === currentLotNorm;
+        }
+      }
+      return true;
+    })
     .sort((a, b) => a.timestamp - b.timestamp);
 
-  // Chuỗi gồm các điểm cũ + điểm hiện tại
+  // Chuỗi gồm các điểm cũ cùng Lô + điểm hiện tại
   const fullSameLevelChain = [...sameLevelHistory, currentRes];
-  const fullZScores = fullSameLevelChain.map(r => 
-    calculateZScore(r.value, currentConfig.mean, currentConfig.sd)
-  );
+  const fullZScores = fullSameLevelChain.map(r => {
+    const rCfg = resolveConfigForResult(r, configs, lots);
+    return calculateZScore(r.value, rCfg.mean, rCfg.sd);
+  });
 
   // 1. QUY TẮC 1-3s (Rejection Rule - Lỗi ngẫu nhiên hoặc hệ thống nặng)
   if (absZ > 3.0) {
@@ -102,7 +159,7 @@ export function evaluateWestgardResult(
     );
 
     for (const otherRes of recentOtherLevels) {
-      const otherConfig = configs[otherRes.level];
+      const otherConfig = resolveConfigForResult(otherRes, configs, lots);
       if (otherConfig && otherConfig.sd > 0) {
         const otherZ = calculateZScore(otherRes.value, otherConfig.mean, otherConfig.sd);
         if ((currentZ > 2.0 && otherZ > 2.0) || (currentZ < -2.0 && otherZ < -2.0)) {
@@ -129,7 +186,7 @@ export function evaluateWestgardResult(
     );
 
     for (const otherRes of recentOtherLevels) {
-      const otherConfig = configs[otherRes.level];
+      const otherConfig = resolveConfigForResult(otherRes, configs, lots);
       if (otherConfig && otherConfig.sd > 0) {
         const otherZ = calculateZScore(otherRes.value, otherConfig.mean, otherConfig.sd);
         const range = Math.abs(currentZ - otherZ);
@@ -236,18 +293,22 @@ export function evaluateWestgardResult(
  */
 export function evaluateAllResults(
   results: QCResult[],
-  configs: Record<QCLevel, QCConfig>
+  configs: Record<QCLevel, QCConfig>,
+  lots?: QCLot[]
 ): (QCResult & { evaluation: WestgardEvaluation })[] {
   const sorted = [...results].sort((a, b) => a.timestamp - b.timestamp);
   
   return sorted.map((res, index) => {
     const historyToPoint = sorted.slice(0, index);
-    const evaluation = evaluateWestgardResult(res, historyToPoint, configs);
+    const resolvedCfg = resolveConfigForResult(res, configs, lots);
+    const evaluation = evaluateWestgardResult(res, historyToPoint, configs, undefined, lots);
     
     // Nếu kết quả đã được ghi nhận vi phạm cụ thể từ dữ liệu đồng bộ/thủ công (bảo toàn quy tắc và CAPA)
     if (res.westgardStatus === 'violation' && res.westgardRule && res.westgardRule !== 'none') {
       return {
         ...res,
+        meanTarget: res.meanTarget ?? resolvedCfg.mean,
+        sdTarget: res.sdTarget ?? resolvedCfg.sd,
         zScore: evaluation.zScore,
         westgardRule: res.westgardRule,
         westgardStatus: 'violation',
@@ -264,6 +325,8 @@ export function evaluateAllResults(
     if (res.isManualEntry && res.westgardStatus === 'passed') {
       return {
         ...res,
+        meanTarget: res.meanTarget ?? resolvedCfg.mean,
+        sdTarget: res.sdTarget ?? resolvedCfg.sd,
         zScore: evaluation.zScore,
         westgardRule: 'none',
         westgardStatus: 'passed',
@@ -278,6 +341,8 @@ export function evaluateAllResults(
 
     return {
       ...res,
+      meanTarget: res.meanTarget ?? resolvedCfg.mean,
+      sdTarget: res.sdTarget ?? resolvedCfg.sd,
       zScore: evaluation.zScore,
       westgardRule: evaluation.rule,
       westgardStatus: evaluation.status,

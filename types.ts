@@ -59,6 +59,8 @@ export interface QCResult {
   timestamp: number;
   lotNumber?: string;
   analyzerName?: string;     // Tên máy xét nghiệm thực hiện
+  meanTarget?: number;       // Mean mục tiêu tại thời điểm đo (bảo toàn khi đổi Lô/Calib)
+  sdTarget?: number;         // SD mục tiêu tại thời điểm đo (bảo toàn khi đổi Lô/Calib)
   technician?: string;       // Kỹ thuật viên chạy máy
   approver?: string;         // Người kiểm tra / phê duyệt
   zScore?: number;           // SD Index

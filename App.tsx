@@ -755,7 +755,7 @@ export const App: React.FC = () => {
   const evaluatedResults = useMemo(() => {
     if (!activeTest) return [];
     const testResults = rawResults.filter(r => r.testId === activeTest.id);
-    const evaluated = evaluateAllResults(testResults, activeTest.configs);
+    const evaluated = evaluateAllResults(testResults, activeTest.configs, activeTest.lots);
     // Tự động kết nối biên bản CAPA đã hoàn tất cho các kết quả vi phạm
     return evaluated.map(r => {
       if (r.westgardStatus === 'violation' && !r.capaId) {
@@ -1025,11 +1025,13 @@ export const App: React.FC = () => {
       timestamp: dateToUse.getTime(),
       technician: currentTechnician,
       lotNumber: activeLevelConfig.currentLot || getStandardLotForTest(selectedTestId, selectedLevel),
+      meanTarget: activeLevelConfig.mean,
+      sdTarget: activeLevelConfig.sd,
       isManualEntry: true
     };
 
     const history = rawResults.filter(r => r.testId === selectedTestId);
-    const evaluation = evaluateWestgardResult(newRes, history, activeTest.configs);
+    const evaluation = evaluateWestgardResult(newRes, history, activeTest.configs, undefined, activeTest.lots);
 
     newRes.zScore = evaluation.zScore;
     newRes.westgardRule = evaluation.rule;
@@ -1094,11 +1096,13 @@ export const App: React.FC = () => {
             value: numVal,
             timestamp: baseTime,
             technician: currentTechnician,
-            lotNumber: cfg?.currentLot || getStandardLotForTest(testId, lvl as QCLevel)
+            lotNumber: cfg?.currentLot || getStandardLotForTest(testId, lvl as QCLevel),
+            meanTarget: cfg?.mean,
+            sdTarget: cfg?.sd
           };
 
           const testHistory = rawResults.filter(r => r.testId === testId);
-          const evaluation = evaluateWestgardResult(itemRes, testHistory, t.configs);
+          const evaluation = evaluateWestgardResult(itemRes, testHistory, t.configs, undefined, t.lots);
 
           itemRes.zScore = evaluation.zScore;
           itemRes.westgardRule = evaluation.rule;
@@ -1314,6 +1318,7 @@ export const App: React.FC = () => {
                 allResultsForTest={evaluatedResults}
                 config={activeLevelConfig}
                 allConfigs={activeTest.configs}
+                lots={activeTest.lots}
                 unit={activeTest.unit}
                 title={`${activeTest.name} - Mức ${selectedLevel}`}
                 onPointClick={handleOpenCapa}

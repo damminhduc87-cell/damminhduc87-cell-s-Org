@@ -2,14 +2,15 @@ import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { 
   LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceLine 
 } from 'recharts';
-import { QCResult, QCConfig, QCLevel } from '../types';
-import { calculateZScore } from '../services/westgardEngine';
+import { QCResult, QCConfig, QCLot, QCLevel } from '../types';
+import { calculateZScore, resolveConfigForResult } from '../services/westgardEngine';
 
 interface LeveyJenningsChartProps {
   data: QCResult[];
   allResultsForTest?: QCResult[];
   config: QCConfig;
   allConfigs?: Record<QCLevel, QCConfig>;
+  lots?: QCLot[];
   unit: string;
   title: string;
   onPointClick?: (result: QCResult) => void;
@@ -22,6 +23,7 @@ export const LeveyJenningsChart: React.FC<LeveyJenningsChartProps> = ({
   allResultsForTest = [],
   config,
   allConfigs,
+  lots = [],
   unit,
   title,
   onPointClick
@@ -32,6 +34,9 @@ export const LeveyJenningsChart: React.FC<LeveyJenningsChartProps> = ({
   
   // Tùy chọn phạm vi hiển thị: Mặc định 30 điểm gần nhất trên di động để các điểm thoáng và dễ thao tác
   const [displayRange, setDisplayRange] = useState<DisplayRangeOption>('recent30');
+
+  // Phương án 3: Mặc định 'all' (Vẽ liên tục theo Z-score + vạch đổi Lô); khi chọn 1 Lô cụ thể sẽ vẽ theo giá trị đo thực tế của Lô đó
+  const [selectedLotFilter, setSelectedLotFilter] = useState<string>('all');
   
   // Chế độ cuộn ngang: Mặc định bật để mỗi điểm có độ rộng tối thiểu 36px, không bị dính vào nhau
   const [isScrollable, setIsScrollable] = useState<boolean>(true);
@@ -45,12 +50,32 @@ export const LeveyJenningsChart: React.FC<LeveyJenningsChartProps> = ({
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const chartContainerRef = useRef<HTMLDivElement>(null);
 
-  // Dữ liệu hiển thị đơn mức (Single Level - Giá trị đo thực tế)
+  // Dữ liệu hiển thị đơn mức (Mỗi điểm tính Z-score theo đúng Mean/SD của Lô tại thời điểm đo)
   const singleChartData = useMemo(() => {
     return [...data]
       .sort((a, b) => a.timestamp - b.timestamp)
       .map(r => {
-        const z = config.sd > 0 ? calculateZScore(r.value, config.mean, config.sd) : 0;
+        const resolvedLot = (r.lotNumber && r.lotNumber !== '---' && r.lotNumber !== 'LOT-DEFAULT')
+          ? r.lotNumber
+          : (config.currentLot || 'LOT-2026');
+
+        // Ưu tiên Mean/SD lưu kèm kết quả -> tra theo Lô trong danh mục Lô -> fallback cấu hình hiện tại
+        let pointMean = mean;
+        let pointSd = sd;
+        if (r.meanTarget !== undefined && r.sdTarget !== undefined && r.sdTarget > 0) {
+          pointMean = r.meanTarget;
+          pointSd = r.sdTarget;
+        } else if (lots && lots.length > 0) {
+          const matchedLot = lots.find(
+            l => l.level === r.level && l.lotNumber.trim().toUpperCase() === resolvedLot.trim().toUpperCase() && l.sd > 0
+          );
+          if (matchedLot) {
+            pointMean = matchedLot.mean;
+            pointSd = matchedLot.sd;
+          }
+        }
+
+        const z = pointSd > 0 ? calculateZScore(r.value, pointMean, pointSd) : 0;
         const d = new Date(r.timestamp);
         const dayStr = String(d.getDate()).padStart(2, '0');
         const monthStr = String(d.getMonth() + 1).padStart(2, '0');
@@ -66,26 +91,80 @@ export const LeveyJenningsChart: React.FC<LeveyJenningsChartProps> = ({
           dateTimeStr: `${hourStr}:${minStr}:${secStr} ${dayStr}/${monthStr}/${yearStr}`,
           value: r.value,
           zScore: z,
+          pointMean,
+          pointSd,
           rule: r.westgardRule || 'none',
           status: r.westgardStatus || 'passed',
           technician: r.technician || 'KTV',
-          lotNumber: (r.lotNumber && r.lotNumber !== '---' && r.lotNumber !== 'LOT-DEFAULT') ? r.lotNumber : (config.currentLot || 'LOT-2026')
+          lotNumber: resolvedLot
         };
       });
-  }, [data, config]);
+  }, [data, config, mean, sd, lots]);
 
-  // Lọc dữ liệu theo phạm vi người dùng chọn & đánh số chartIndex độc nhất
+  // Danh sách các Số Lô xuất hiện trong dữ liệu (để chọn lọc riêng từng Lô theo Phương án 3)
+  const availableLots = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    singleChartData.forEach(d => {
+      if (d.lotNumber && !seen.has(d.lotNumber)) {
+        seen.add(d.lotNumber);
+        list.push(d.lotNumber);
+      }
+    });
+    return list;
+  }, [singleChartData]);
+
+  // Lọc dữ liệu theo Lô & phạm vi người dùng chọn & đánh số chartIndex độc nhất
   const filteredSingleData = useMemo(() => {
     if (singleChartData.length === 0) return [];
     let list = singleChartData;
+    if (selectedLotFilter !== 'all') {
+      list = list.filter(d => d.lotNumber === selectedLotFilter);
+    }
     if (displayRange === 'recent30') {
-      list = singleChartData.slice(-30);
+      list = list.slice(-30);
     }
     return list.map((item, idx) => ({
       ...item,
       chartIndex: idx
     }));
-  }, [singleChartData, displayRange]);
+  }, [singleChartData, displayRange, selectedLotFilter]);
+
+  // Phát hiện các điểm mốc Đổi Lô / Calib để vẽ vạch kẻ dọc phân tách trên biểu đồ liên tục
+  const lotTransitions = useMemo(() => {
+    if (selectedLotFilter !== 'all' || filteredSingleData.length < 2) return [];
+    const transitions: { chartIndex: number; lotNumber: string }[] = [];
+    for (let i = 1; i < filteredSingleData.length; i++) {
+      const prev = filteredSingleData[i - 1];
+      const curr = filteredSingleData[i];
+      if (
+        curr.lotNumber !== prev.lotNumber ||
+        Math.abs(curr.pointMean - prev.pointMean) > 0.0001 ||
+        Math.abs(curr.pointSd - prev.pointSd) > 0.0001
+      ) {
+        transitions.push({
+          chartIndex: curr.chartIndex,
+          lotNumber: curr.lotNumber
+        });
+      }
+    }
+    return transitions;
+  }, [filteredSingleData, selectedLotFilter]);
+
+  // Cấu hình Mean/SD riêng khi đang lọc xem 1 Lô cụ thể
+  const activeLotConfig = useMemo(() => {
+    if (selectedLotFilter === 'all') return { mean, sd };
+    const matched = lots.find(
+      l => l.lotNumber.trim().toUpperCase() === selectedLotFilter.trim().toUpperCase() && l.sd > 0
+    );
+    if (matched) return { mean: matched.mean, sd: matched.sd };
+    if (filteredSingleData.length > 0 && filteredSingleData[0].pointSd > 0) {
+      return { mean: filteredSingleData[0].pointMean, sd: filteredSingleData[0].pointSd };
+    }
+    return { mean, sd };
+  }, [selectedLotFilter, lots, filteredSingleData, mean, sd]);
+
+  const isZScoreSingleMode = selectedLotFilter === 'all';
 
   // Dữ liệu hiển thị đa mức chuẩn hóa (Multi-level Normalized Z-score -4SD đến +4SD)
   const multiLevelChartData = useMemo(() => {
@@ -105,7 +184,7 @@ export const LeveyJenningsChart: React.FC<LeveyJenningsChartProps> = ({
             dateTimeStr: new Date(r.timestamp).toLocaleDateString('vi-VN'),
           };
         }
-        const cfg = allConfigs?.[r.level];
+        const cfg = resolveConfigForResult(r, allConfigs, lots);
         if (cfg && cfg.sd > 0) {
           const z = calculateZScore(r.value, cfg.mean, cfg.sd);
           mapByTime[timeKey][`z_${r.level}`] = z;
@@ -115,7 +194,7 @@ export const LeveyJenningsChart: React.FC<LeveyJenningsChartProps> = ({
       });
 
     return Object.values(mapByTime);
-  }, [allResultsForTest, allConfigs]);
+  }, [allResultsForTest, allConfigs, lots]);
 
   const filteredMultiData = useMemo(() => {
     if (multiLevelChartData.length === 0) return [];
@@ -151,9 +230,14 @@ export const LeveyJenningsChart: React.FC<LeveyJenningsChartProps> = ({
   }, [displayRange, isScrollable, isMultiLevelView]);
 
   const yDomainSingle = useMemo(() => [
-    Number((mean - zoomLevel * sd).toFixed(2)),
-    Number((mean + zoomLevel * sd).toFixed(2))
-  ], [mean, sd, zoomLevel]);
+    Number((activeLotConfig.mean - zoomLevel * activeLotConfig.sd).toFixed(2)),
+    Number((activeLotConfig.mean + zoomLevel * activeLotConfig.sd).toFixed(2))
+  ], [activeLotConfig, zoomLevel]);
+
+  const zScoreTicks = useMemo(() => {
+    const all = [-4, -3, -2, -1, 0, 1, 2, 3, 4];
+    return all.filter(t => Math.abs(t) <= zoomLevel);
+  }, [zoomLevel]);
 
   const formatRefLabel = (label: string, value: number) => {
     return `${value.toFixed(2)} (${label})`;
@@ -404,52 +488,104 @@ export const LeveyJenningsChart: React.FC<LeveyJenningsChartProps> = ({
         </div>
       </div>
 
-      {/* 2. Bộ lọc khoảng thời gian trực quan (Tabs) */}
-      <div className="pt-3 pb-2 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100">
-        <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0 custom-scrollbar">
-          <span className="text-[10px] uppercase font-bold text-slate-400 mr-1 shrink-0">
-            Hiển thị:
-          </span>
-          {[
-            { id: 'recent30', label: '30 điểm gần nhất' },
-            { id: 'all', label: `Tất cả (${data.length} điểm)` }
-          ].map(opt => {
-            const isSelected = displayRange === opt.id;
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => {
-                  setDisplayRange(opt.id as DisplayRangeOption);
-                  setSelectedPoint(null);
-                }}
-                className={`px-2.5 py-1 rounded-lg text-xs font-bold shrink-0 transition-all cursor-pointer ${
-                  isSelected
-                    ? 'bg-blue-600 text-white shadow-xs'
-                    : 'bg-slate-100 hover:bg-slate-200 text-slate-600'
-                }`}
-              >
-                {opt.label}
-              </button>
-            );
-          })}
+      {/* 2. Bộ lọc khoảng thời gian & Chọn Lô (Phương án 3) */}
+      <div className="pt-3 pb-2 flex flex-col gap-2.5 border-b border-slate-100">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0 custom-scrollbar">
+            <span className="text-[10px] uppercase font-bold text-slate-400 mr-1 shrink-0">
+              Hiển thị:
+            </span>
+            {[
+              { id: 'recent30', label: '30 điểm gần nhất' },
+              { id: 'all', label: `Tất cả (${data.length} điểm)` }
+            ].map(opt => {
+              const isSelected = displayRange === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => {
+                    setDisplayRange(opt.id as DisplayRangeOption);
+                    setSelectedPoint(null);
+                  }}
+                  className={`px-2.5 py-1 rounded-lg text-xs font-bold shrink-0 transition-all cursor-pointer ${
+                    isSelected
+                      ? 'bg-blue-600 text-white shadow-xs'
+                      : 'bg-slate-100 hover:bg-slate-200 text-slate-600'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Legend status indicators */}
+          <div className="flex items-center gap-3 text-[11px] font-semibold text-slate-600 flex-wrap shrink-0">
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 shadow-2xs font-bold">
+              <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 ring-2 ring-emerald-200"></span>
+              Hợp lệ (Xanh)
+            </span>
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-50 text-amber-800 border border-amber-200 shadow-2xs font-bold">
+              <span className="w-2.5 h-2.5 rounded-full bg-amber-500 ring-2 ring-amber-200"></span>
+              Cảnh báo 1-2s (Vàng)
+            </span>
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-red-50 text-red-800 border border-red-200 shadow-2xs font-bold">
+              <span className="w-2.5 h-2.5 rounded-full bg-red-500 ring-2 ring-red-200"></span>
+              Vi phạm Westgard (Đỏ)
+            </span>
+          </div>
         </div>
 
-        {/* Legend status indicators */}
-        <div className="flex items-center gap-3 text-[11px] font-semibold text-slate-600 flex-wrap shrink-0">
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 shadow-2xs font-bold">
-            <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 ring-2 ring-emerald-200"></span>
-            Hợp lệ (Xanh)
-          </span>
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-50 text-amber-800 border border-amber-200 shadow-2xs font-bold">
-            <span className="w-2.5 h-2.5 rounded-full bg-amber-500 ring-2 ring-amber-200"></span>
-            Cảnh báo 1-2s (Vàng)
-          </span>
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-red-50 text-red-800 border border-red-200 shadow-2xs font-bold">
-            <span className="w-2.5 h-2.5 rounded-full bg-red-500 ring-2 ring-red-200"></span>
-            Vi phạm Westgard (Đỏ)
-          </span>
-        </div>
+        {/* Bộ lọc Số Lô (Chuyển đổi giữa Z-score liên tục và Giá trị thực theo Lô) */}
+        {!isMultiLevelView && availableLots.length > 0 && (
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0 custom-scrollbar">
+            <span className="text-[10px] uppercase font-bold text-slate-400 mr-1 shrink-0">
+              Lô QC:
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedLotFilter('all');
+                setSelectedPoint(null);
+              }}
+              className={`px-2.5 py-1 rounded-lg text-xs font-bold shrink-0 transition-all cursor-pointer ${
+                selectedLotFilter === 'all'
+                  ? 'bg-indigo-600 text-white shadow-xs'
+                  : 'bg-slate-100 hover:bg-slate-200 text-slate-600'
+              }`}
+              title="Xem liên tục theo Z-score (SDI) và đánh dấu vạch chuyển Lô"
+            >
+              Tất cả (Z-score liên tục)
+            </button>
+            {availableLots.map(lot => {
+              const isLotSelected = selectedLotFilter === lot;
+              return (
+                <button
+                  key={lot}
+                  type="button"
+                  onClick={() => {
+                    setSelectedLotFilter(lot);
+                    setSelectedPoint(null);
+                  }}
+                  className={`px-2.5 py-1 rounded-lg text-xs font-bold shrink-0 transition-all cursor-pointer ${
+                    isLotSelected
+                      ? 'bg-indigo-600 text-white shadow-xs'
+                      : 'bg-slate-100 hover:bg-slate-200 text-slate-600'
+                  }`}
+                  title={`Xem riêng Lô ${lot} theo giá trị đo thực tế (${unit})`}
+                >
+                  {lot}
+                </button>
+              );
+            })}
+            <span className="text-[10px] text-slate-400 italic ml-2 hidden md:inline shrink-0">
+              {isZScoreSingleMode
+                ? 'Đang vẽ liên tục theo Z-score (SDI) • Tự động giữ nguyên Mean/SD từng Lô'
+                : `Đang vẽ giá trị thực tế (${unit}) • Mean: ${activeLotConfig.mean}, SD: ${activeLotConfig.sd}`}
+            </span>
+          </div>
+        )}
       </div>
 
       {/* 3. Banner hướng dẫn vuốt ngang trên điện thoại */}
@@ -499,7 +635,9 @@ export const LeveyJenningsChart: React.FC<LeveyJenningsChartProps> = ({
                   interval={isScrollable ? 0 : (activeDataLength > 40 ? Math.ceil(activeDataLength / 12) : 'preserveStartEnd')}
                 />
                 <YAxis 
-                  domain={yDomainSingle} 
+                  domain={isZScoreSingleMode ? [-zoomLevel, zoomLevel] : yDomainSingle} 
+                  ticks={isZScoreSingleMode ? zScoreTicks : undefined}
+                  tickFormatter={isZScoreSingleMode ? (v) => `${v > 0 ? '+' : ''}${v}SD` : undefined}
                   tick={{ fontSize: 11, fill: '#64748B', fontWeight: 600 }} 
                   axisLine={{ stroke: '#E2E8F0' }} 
                   tickLine={false} 
@@ -512,7 +650,7 @@ export const LeveyJenningsChart: React.FC<LeveyJenningsChartProps> = ({
                     const d = hoveredPoint || (active && payload && payload.length ? payload[0].payload : null);
                     if (d) {
                       return (
-                        <div className="bg-[#0F1F3D] text-white p-3 rounded-xl shadow-xl text-xs border border-slate-700 min-w-[220px] pointer-events-none select-none">
+                        <div className="bg-[#0F1F3D] text-white p-3 rounded-xl shadow-xl text-xs border border-slate-700 min-w-[230px] pointer-events-none select-none">
                           <p className="text-slate-400 font-medium mb-1 border-b border-slate-700 pb-1 flex items-center justify-between gap-3">
                             <span className="truncate">{d.dateTimeStr}</span>
                             <span className="text-[10px] text-blue-400 font-bold shrink-0 bg-blue-950/80 px-2 py-0.5 rounded border border-blue-800/60">
@@ -522,7 +660,10 @@ export const LeveyJenningsChart: React.FC<LeveyJenningsChartProps> = ({
                           <p className="text-sm font-black text-white mt-1">
                             Giá trị đo: <span className="text-blue-400 font-black">{d.value} {unit}</span>
                           </p>
-                          <p className="font-semibold text-slate-300">
+                          <p className="text-[11px] text-slate-400">
+                            Mốc Lô: <strong className="text-slate-200">{d.pointMean} ± {d.pointSd} {unit}</strong>
+                          </p>
+                          <p className="font-semibold text-slate-300 mt-0.5">
                             Độ lệch Z-score:{' '}
                             <span className={d.status === 'violation' ? 'text-red-400 font-bold' : d.status === 'warning' ? 'text-amber-400 font-bold' : 'text-emerald-400 font-bold'}>
                               {d.zScore > 0 ? '+' : ''}{d.zScore} SD
@@ -542,18 +683,50 @@ export const LeveyJenningsChart: React.FC<LeveyJenningsChartProps> = ({
                     return null;
                   }}
                 />
-                {/* Reference Lines */}
-                <ReferenceLine y={mean} stroke="#0F1F3D" strokeWidth={2} label={{ position: 'right', value: formatRefLabel('Mean', mean), fontSize: 10, fill: '#0F1F3D', fontWeight: 700 }} />
-                <ReferenceLine y={mean + sd} stroke="#94A3B8" strokeDasharray="3 3" strokeWidth={1} label={{ position: 'right', value: formatRefLabel('+1SD', mean + sd), fontSize: 9, fill: '#64748B' }} />
-                <ReferenceLine y={mean - sd} stroke="#94A3B8" strokeDasharray="3 3" strokeWidth={1} label={{ position: 'right', value: formatRefLabel('-1SD', mean - sd), fontSize: 9, fill: '#64748B' }} />
-                <ReferenceLine y={mean + 2 * sd} stroke="#F59E0B" strokeDasharray="4 4" strokeWidth={1.5} label={{ position: 'right', value: formatRefLabel('+2SD', mean + 2 * sd), fontSize: 9, fill: '#D97706', fontWeight: 600 }} />
-                <ReferenceLine y={mean - 2 * sd} stroke="#F59E0B" strokeDasharray="4 4" strokeWidth={1.5} label={{ position: 'right', value: formatRefLabel('-2SD', mean - 2 * sd), fontSize: 9, fill: '#D97706', fontWeight: 600 }} />
-                <ReferenceLine y={mean + 3 * sd} stroke="#EF4444" strokeDasharray="5 5" strokeWidth={1.5} label={{ position: 'right', value: formatRefLabel('+3SD', mean + 3 * sd), fontSize: 9, fill: '#DC2626', fontWeight: 700 }} />
-                <ReferenceLine y={mean - 3 * sd} stroke="#EF4444" strokeDasharray="5 5" strokeWidth={1.5} label={{ position: 'right', value: formatRefLabel('-3SD', mean - 3 * sd), fontSize: 9, fill: '#DC2626', fontWeight: 700 }} />
+                {/* Vạch đứng đánh dấu mốc Đổi Lô / Calib trên biểu đồ liên tục */}
+                {isZScoreSingleMode && lotTransitions.map((tr) => (
+                  <ReferenceLine
+                    key={`lot-transition-${tr.chartIndex}-${tr.lotNumber}`}
+                    x={tr.chartIndex}
+                    stroke="#7C3AED"
+                    strokeDasharray="4 4"
+                    strokeWidth={2}
+                    label={{
+                      position: 'insideTopLeft',
+                      value: `Đổi Lô: ${tr.lotNumber}`,
+                      fontSize: 10,
+                      fill: '#6D28D9',
+                      fontWeight: 700
+                    }}
+                  />
+                ))}
+
+                {/* Reference Lines: Chế độ Z-score (Mặc định) hoặc Giá trị thực (Khi lọc 1 Lô) */}
+                {isZScoreSingleMode ? (
+                  <>
+                    <ReferenceLine y={0} stroke="#0F1F3D" strokeWidth={2} label={{ position: 'right', value: '0 (Mean)', fontSize: 10, fill: '#0F1F3D', fontWeight: 700 }} />
+                    <ReferenceLine y={1} stroke="#94A3B8" strokeDasharray="3 3" strokeWidth={1} label={{ position: 'right', value: '+1SD', fontSize: 9, fill: '#64748B' }} />
+                    <ReferenceLine y={-1} stroke="#94A3B8" strokeDasharray="3 3" strokeWidth={1} label={{ position: 'right', value: '-1SD', fontSize: 9, fill: '#64748B' }} />
+                    <ReferenceLine y={2} stroke="#F59E0B" strokeDasharray="4 4" strokeWidth={1.5} label={{ position: 'right', value: '+2SD', fontSize: 9, fill: '#D97706', fontWeight: 600 }} />
+                    <ReferenceLine y={-2} stroke="#F59E0B" strokeDasharray="4 4" strokeWidth={1.5} label={{ position: 'right', value: '-2SD', fontSize: 9, fill: '#D97706', fontWeight: 600 }} />
+                    <ReferenceLine y={3} stroke="#EF4444" strokeDasharray="5 5" strokeWidth={1.5} label={{ position: 'right', value: '+3SD', fontSize: 9, fill: '#DC2626', fontWeight: 700 }} />
+                    <ReferenceLine y={-3} stroke="#EF4444" strokeDasharray="5 5" strokeWidth={1.5} label={{ position: 'right', value: '-3SD', fontSize: 9, fill: '#DC2626', fontWeight: 700 }} />
+                  </>
+                ) : (
+                  <>
+                    <ReferenceLine y={activeLotConfig.mean} stroke="#0F1F3D" strokeWidth={2} label={{ position: 'right', value: formatRefLabel('Mean', activeLotConfig.mean), fontSize: 10, fill: '#0F1F3D', fontWeight: 700 }} />
+                    <ReferenceLine y={activeLotConfig.mean + activeLotConfig.sd} stroke="#94A3B8" strokeDasharray="3 3" strokeWidth={1} label={{ position: 'right', value: formatRefLabel('+1SD', activeLotConfig.mean + activeLotConfig.sd), fontSize: 9, fill: '#64748B' }} />
+                    <ReferenceLine y={activeLotConfig.mean - activeLotConfig.sd} stroke="#94A3B8" strokeDasharray="3 3" strokeWidth={1} label={{ position: 'right', value: formatRefLabel('-1SD', activeLotConfig.mean - activeLotConfig.sd), fontSize: 9, fill: '#64748B' }} />
+                    <ReferenceLine y={activeLotConfig.mean + 2 * activeLotConfig.sd} stroke="#F59E0B" strokeDasharray="4 4" strokeWidth={1.5} label={{ position: 'right', value: formatRefLabel('+2SD', activeLotConfig.mean + 2 * activeLotConfig.sd), fontSize: 9, fill: '#D97706', fontWeight: 600 }} />
+                    <ReferenceLine y={activeLotConfig.mean - 2 * activeLotConfig.sd} stroke="#F59E0B" strokeDasharray="4 4" strokeWidth={1.5} label={{ position: 'right', value: formatRefLabel('-2SD', activeLotConfig.mean - 2 * activeLotConfig.sd), fontSize: 9, fill: '#D97706', fontWeight: 600 }} />
+                    <ReferenceLine y={activeLotConfig.mean + 3 * activeLotConfig.sd} stroke="#EF4444" strokeDasharray="5 5" strokeWidth={1.5} label={{ position: 'right', value: formatRefLabel('+3SD', activeLotConfig.mean + 3 * activeLotConfig.sd), fontSize: 9, fill: '#DC2626', fontWeight: 700 }} />
+                    <ReferenceLine y={activeLotConfig.mean - 3 * activeLotConfig.sd} stroke="#EF4444" strokeDasharray="5 5" strokeWidth={1.5} label={{ position: 'right', value: formatRefLabel('-3SD', activeLotConfig.mean - 3 * activeLotConfig.sd), fontSize: 9, fill: '#DC2626', fontWeight: 700 }} />
+                  </>
+                )}
 
                 <Line
                   type="monotone"
-                  dataKey="value"
+                  dataKey={isZScoreSingleMode ? 'zScore' : 'value'}
                   stroke="#2563EB"
                   strokeWidth={2}
                   dot={renderCustomDot}
